@@ -17,8 +17,13 @@ lookahead bias using:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime
+import os
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+import zipfile
 
 import numpy as np
 import pandas as pd
@@ -45,10 +50,13 @@ class BacktestConfig:
     cooldown_bars: int = 10            # min bars between events on the same level band
     is_end_date: str = "2023-12-31"    # In-Sample cutoff; Out-of-Sample starts next day
     n_bootstrap: int = 1000            # block-bootstrap iterations for 95% CIs
-    entry_mode: str = "limit"          # 'limit' (band edge) or 'confirm' (approach close)
+    grid_recluster_freq: int = 10      # coarser rebalance step for IS grid search
+    entry_mode: str = "touch_limit"    # 'touch_limit' ('limit') or 'confirm_close' ('confirm')
     target_r: float = 2.0              # fixed R-multiple target for trade overlay
     use_next_level_target: bool = True # use nearest opposing level target when available
     include_shorts: bool = False       # trade overlay: long support (+ optional short resistance)
+    slippage_bps: float = 0.0          # round-trip slippage in basis points of entry price
+    max_open_positions: Optional[int] = None  # optional cap on concurrent open trades
     control_clearance_atr: float = 1.5 # control bar clearance from any active level, in ATRs
     vol_window: int = 252              # causal rolling window for volatility tertile bucket
     random_seed: int = 42
@@ -488,27 +496,62 @@ def match_controls(
 
 
 # ------------------------------------------------------- full backtest run
+def _run_ticker_worker(args: Tuple[str, pd.DataFrame, Params, BacktestConfig]):
+    ticker, df, p, cfg = args
+    return run_ticker_events(ticker, df, p=p, cfg=cfg)
+
+
+def _resolve_n_jobs(n_jobs: int) -> int:
+    if n_jobs is None or n_jobs == 1:
+        return 1
+    if n_jobs <= 0:
+        return max(1, os.cpu_count() or 1)
+    return n_jobs
+
+
 def run_backtest(
     data_dict: Dict[str, pd.DataFrame],
     p: Params = Params(),
     cfg: BacktestConfig = BacktestConfig(),
     date_start: Optional[str] = None,
     date_end: Optional[str] = None,
+    n_jobs: int = -1,
     show_progress: bool = False,
 ) -> pd.DataFrame:
-    """Run point-in-time event study and control matching across a universe of tickers."""
+    """Run point-in-time event study and control matching across a universe of tickers.
+
+    `n_jobs=-1` uses all available CPU cores via `ProcessPoolExecutor`.
+    `n_jobs=1` runs sequentially in-process for deterministic debugging/tests.
+    Results are assembled in input ticker order so `n_jobs=-1` matches `n_jobs=1`.
+    """
     items = list(data_dict.items())
-    if show_progress:
-        try:
-            from tqdm.auto import tqdm
-            items = tqdm(items, desc=f"p_atr={p.pivot_atr} c_atr={p.cluster_atr} {p.level_mode}")
-        except ImportError:
-            pass
+    workers = _resolve_n_jobs(n_jobs)
+    tasks = [(t, df, p, cfg) for t, df in items]
+
+    if workers == 1 or len(tasks) <= 1:
+        it: Iterable = tasks
+        if show_progress:
+            try:
+                from tqdm.auto import tqdm
+                it = tqdm(tasks, desc=f"p_atr={p.pivot_atr} c_atr={p.cluster_atr} {p.level_mode}")
+            except ImportError:
+                pass
+        results = [_run_ticker_worker(t) for t in it]
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            it = ex.map(_run_ticker_worker, tasks)
+            if show_progress:
+                try:
+                    from tqdm.auto import tqdm
+                    it = tqdm(it, total=len(tasks),
+                              desc=f"p_atr={p.pivot_atr} c_atr={p.cluster_atr} {p.level_mode}")
+                except ImportError:
+                    pass
+            results = list(it)
 
     frames: List[pd.DataFrame] = []
     ctrl_pool: List[dict] = []
-    for ticker, df in items:
-        ev_df, cpool = run_ticker_events(ticker, df, p=p, cfg=cfg)
+    for ev_df, cpool in results:
         if not ev_df.empty:
             frames.append(ev_df)
         ctrl_pool.extend(cpool)
@@ -533,6 +576,56 @@ def run_backtest(
         ctrl_pool = [r for r in ctrl_pool if r["date"] <= ts_end]
 
     return match_controls(events_df.reset_index(drop=True), ctrl_pool, data_dict, cfg=cfg)
+
+
+def events_cache_key(universe: str, p: Params, cfg: BacktestConfig) -> str:
+    """Deterministic cache key for Parquet persistence of event-study outputs."""
+    return f"{universe}_pa{p.pivot_atr}_ca{p.cluster_atr}_{p.level_mode}_rf{cfg.recluster_freq}"
+
+
+def load_or_run_backtest(
+    data_dict: Dict[str, pd.DataFrame],
+    cache_dir: Path | str,
+    universe: str,
+    p: Params = Params(),
+    cfg: BacktestConfig = BacktestConfig(),
+    refresh: bool = False,
+    n_jobs: int = -1,
+    show_progress: bool = False,
+) -> Tuple[pd.DataFrame, Path, bool]:
+    """Load cached events Parquet if present; otherwise run and save it.
+
+    Returns `(events_df, cache_path, loaded_from_cache)`.
+    """
+    cache_path = Path(cache_dir) / f"events_{events_cache_key(universe, p, cfg)}.parquet"
+    if cache_path.exists() and not refresh:
+        return pd.read_parquet(cache_path), cache_path, True
+    ev_df = run_backtest(data_dict, p=p, cfg=cfg, n_jobs=n_jobs, show_progress=show_progress)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    ev_df.to_parquet(cache_path, index=False)
+    return ev_df, cache_path, False
+
+
+def filter_events(
+    events_df: pd.DataFrame,
+    min_touches: Optional[int] = None,
+    min_clean_touch_ratio: Optional[float] = None,
+    vol_buckets: Optional[Sequence[str]] = None,
+    sides: Optional[Sequence[str]] = None,
+) -> pd.DataFrame:
+    """Filter event-study rows by validated high-signal quality attributes."""
+    if events_df.empty:
+        return events_df.copy()
+    mask = np.ones(len(events_df), dtype=bool)
+    if min_touches is not None and "touches" in events_df.columns:
+        mask &= events_df["touches"].to_numpy(float) >= min_touches
+    if min_clean_touch_ratio is not None and "clean_touch_ratio" in events_df.columns:
+        mask &= events_df["clean_touch_ratio"].to_numpy(float) >= min_clean_touch_ratio
+    if vol_buckets is not None and "vol_bucket" in events_df.columns:
+        mask &= events_df["vol_bucket"].isin(list(vol_buckets)).to_numpy()
+    if sides is not None and "side" in events_df.columns:
+        mask &= events_df["side"].isin(list(sides)).to_numpy()
+    return events_df.loc[mask].reset_index(drop=True)
 
 
 # ----------------------------------------------------------- statistics
@@ -695,17 +788,23 @@ def run_param_grid(
     cfg: BacktestConfig = BacktestConfig(),
     pivot_atrs: Sequence[float] = (1.0, 1.5, 2.0, 2.5),
     cluster_atrs: Sequence[float] = (0.5, 0.75, 1.0),
-    level_modes: Sequence[str] = ("mixed", "split"),
+    level_modes: Sequence[str] = ("mixed",),
     date_end: Optional[str] = None,
+    n_jobs: int = -1,
 ) -> pd.DataFrame:
-    """Run coarse parameter sensitivity grid (defaults to In-Sample <= is_end_date)."""
+    """Run coarse parameter sensitivity grid (defaults to In-Sample <= is_end_date).
+
+    Uses `cfg.grid_recluster_freq` for faster sweeps while keeping weekly
+    re-clustering for the main baseline and locked OOS evaluation.
+    """
     cutoff = date_end if date_end is not None else cfg.is_end_date
+    grid_cfg = replace(cfg, recluster_freq=cfg.grid_recluster_freq)
     rows = []
     for lm in level_modes:
         for pa in pivot_atrs:
             for ca in cluster_atrs:
                 p = replace(base_params, pivot_atr=pa, cluster_atr=ca, level_mode=lm)
-                ev = run_backtest(data_dict, p=p, cfg=cfg, date_end=cutoff)
+                ev = run_backtest(data_dict, p=p, cfg=grid_cfg, date_end=cutoff, n_jobs=n_jobs)
                 if ev.empty:
                     rows.append({
                         "level_mode": lm, "pivot_atr": pa, "cluster_atr": ca,
@@ -763,6 +862,7 @@ def _compute_trade_stats(trades: pd.DataFrame) -> dict:
         return {
             "n_trades": 0, "win_rate": np.nan, "expectancy_r": np.nan,
             "profit_factor": np.nan, "max_drawdown_r": np.nan, "total_r": 0.0,
+            "max_concurrent_open": 0,
         }
     r = trades["pnl_r"].to_numpy(float)
     wins = r[r > 0]
@@ -771,6 +871,7 @@ def _compute_trade_stats(trades: pd.DataFrame) -> dict:
     eq = np.cumsum(r)
     peak = np.maximum.accumulate(np.r_[0.0, eq])[1:]
     max_dd = float(np.max(peak - eq)) if len(eq) else 0.0
+    max_conc = int(trades["concurrent_open"].max()) if "concurrent_open" in trades.columns else 0
     return {
         "n_trades": int(len(r)),
         "win_rate": float((r > 0).mean()),
@@ -778,6 +879,7 @@ def _compute_trade_stats(trades: pd.DataFrame) -> dict:
         "profit_factor": pf,
         "max_drawdown_r": max_dd,
         "total_r": float(r.sum()),
+        "max_concurrent_open": max_conc,
     }
 
 
@@ -785,34 +887,63 @@ def simulate_trades(
     data_dict: Dict[str, pd.DataFrame],
     events_df: pd.DataFrame,
     cfg: BacktestConfig = BacktestConfig(),
+    min_touches: Optional[int] = None,
+    min_clean_touch_ratio: Optional[float] = None,
+    vol_buckets: Optional[Sequence[str]] = None,
+    sides: Optional[Sequence[str]] = None,
 ) -> Tuple[pd.DataFrame, dict, pd.DataFrame]:
     """Simulate simple trade-rule overlay on event study rows.
 
     Long near support (and optional short near resistance when `cfg.include_shorts`).
-    Stop hits first on ambiguous daily bars where both stop and target trigger.
+    Supports:
+      - `entry_mode`: `'touch_limit'`/`'limit'` or `'confirm_close'`/`'confirm'`
+        (enters on approach close only if close holds inside/beyond the band).
+      - `slippage_bps`: round-trip slippage in basis points deducted from P&L.
+      - `max_open_positions`: caps simultaneous open trades; peak concurrency is
+        always reported as `max_concurrent_open`.
+      - Daily-bar ambiguity rule: stop assumed hit first.
     """
-    if events_df.empty:
+    filtered = filter_events(
+        events_df,
+        min_touches=min_touches,
+        min_clean_touch_ratio=min_clean_touch_ratio,
+        vol_buckets=vol_buckets,
+        sides=sides,
+    )
+    if filtered.empty:
         return pd.DataFrame(), _compute_trade_stats(pd.DataFrame()), pd.DataFrame()
 
     arrays = {
-        t: (df["High"].to_numpy(float), df["Low"].to_numpy(float), df["Close"].to_numpy(float))
+        t: (df["High"].to_numpy(float), df["Low"].to_numpy(float), df["Close"].to_numpy(float), df.index)
         for t, df in data_dict.items()
     }
+    entry_mode = cfg.entry_mode
+    is_confirm = entry_mode in ("confirm_close", "confirm")
 
     rows = []
-    ev_sorted = events_df.sort_values("date")
+    open_exits: List[pd.Timestamp] = []  # exit timestamps of currently open trades
+    ev_sorted = filtered.sort_values("date")
     for _, ev in ev_sorted.iterrows():
         side = ev["side"]
         if side == "resistance" and not cfg.include_shorts:
             continue
-        hi_arr, lo_arr, cl_arr = arrays[ev["ticker"]]
+        hi_arr, lo_arr, cl_arr, d_idx = arrays[ev["ticker"]]
         b = int(ev["bar_idx"])
+        entry_date = pd.Timestamp(ev["date"])
         a_b = float(ev["atr"])
         if not np.isfinite(a_b) or a_b <= 0:
             continue
 
+        # Prune closed positions strictly before current entry date
+        open_exits = [dt for dt in open_exits if dt > entry_date]
+        if cfg.max_open_positions is not None and len(open_exits) >= cfg.max_open_positions:
+            continue
+
+        approach_close = float(ev["approach_close"])
         if side == "support":
-            entry = float(ev["band_hi"]) if cfg.entry_mode == "limit" else float(ev["approach_close"])
+            if is_confirm and approach_close < float(ev["band_lo"]):
+                continue
+            entry = approach_close if is_confirm else float(ev["band_hi"])
             stop = float(ev["band_lo"]) - cfg.break_m_atr * a_b
             risk = entry - stop
             if risk <= 0:
@@ -824,7 +955,9 @@ def simulate_trades(
                     target = nt
             direction = 1.0
         else:
-            entry = float(ev["band_lo"]) if cfg.entry_mode == "limit" else float(ev["approach_close"])
+            if is_confirm and approach_close > float(ev["band_hi"]):
+                continue
+            entry = approach_close if is_confirm else float(ev["band_lo"])
             stop = float(ev["band_hi"]) + cfg.break_m_atr * a_b
             risk = stop - entry
             if risk <= 0:
@@ -840,9 +973,10 @@ def simulate_trades(
         if end <= b + 1:
             continue
 
-        exit_px = float(cl_arr[end - 1])
+        exit_idx = end - 1
+        exit_px = float(cl_arr[exit_idx])
         exit_reason = "time"
-        bars_held = end - 1 - b
+        bars_held = exit_idx - b
         for f in range(b + 1, end):
             if direction > 0:
                 hit_stop = lo_arr[f] <= stop
@@ -853,18 +987,26 @@ def simulate_trades(
             if hit_stop:  # ambiguity rule: stop assumed hit first
                 exit_px = stop
                 exit_reason = "stop"
+                exit_idx = f
                 bars_held = f - b
                 break
             if hit_tgt:
                 exit_px = target
                 exit_reason = "target"
+                exit_idx = f
                 bars_held = f - b
                 break
 
-        pnl_r = direction * (exit_px - entry) / risk
+        exit_date = pd.Timestamp(d_idx[exit_idx])
+        open_exits.append(exit_date)
+        concurrent_open = len(open_exits)
+
+        slip_cost = entry * (cfg.slippage_bps / 10000.0) if cfg.slippage_bps else 0.0
+        pnl_r = (direction * (exit_px - entry) - slip_cost) / risk
         rows.append({
             "ticker": ev["ticker"],
-            "date": ev["date"],
+            "date": entry_date,
+            "exit_date": exit_date,
             "side": side,
             "ma_regime": ev["ma_regime"],
             "entry": entry,
@@ -873,6 +1015,7 @@ def simulate_trades(
             "exit_px": exit_px,
             "exit_reason": exit_reason,
             "bars_held": bars_held,
+            "concurrent_open": concurrent_open,
             "pnl_r": pnl_r,
         })
 
@@ -889,3 +1032,117 @@ def simulate_trades(
         regime_rows.append(st)
     by_regime = pd.DataFrame(regime_rows).set_index("ma_regime")
     return trades, overall, by_regime
+
+
+# ------------------------------------------------------- report export bundle
+def _df_to_md(df: pd.DataFrame, round_digits: int = 4) -> str:
+    if df is None or df.empty:
+        return "_No data._"
+    disp = df.copy()
+    num_cols = disp.select_dtypes(include=[np.number]).columns
+    disp[num_cols] = disp[num_cols].round(round_digits)
+    try:
+        return disp.to_markdown()
+    except Exception:
+        return "```\n" + disp.to_string() + "\n```"
+
+
+def export_report_bundle(
+    reports_dir: Path | str,
+    universe: str,
+    p: Params,
+    cfg: BacktestConfig,
+    summary_df: pd.DataFrame,
+    spread_df: pd.DataFrame,
+    slices: Dict[str, pd.DataFrame],
+    grid_df: Optional[pd.DataFrame] = None,
+    plateau: Optional[dict] = None,
+    oos_locked_stats: Optional[dict] = None,
+    trade_unfiltered: Optional[Tuple[dict, pd.DataFrame]] = None,
+    trade_filtered: Optional[Tuple[dict, pd.DataFrame]] = None,
+    date_range: str = "",
+    runtime_sec: Optional[float] = None,
+    chart_paths: Optional[Sequence[Path | str]] = None,
+    timestamp: Optional[str] = None,
+) -> Tuple[Path, Path]:
+    """Write a self-contained Markdown report and ZIP bundle (report + PNG charts).
+
+    Returns `(md_path, zip_path)`.
+    """
+    rdir = Path(reports_dir)
+    rdir.mkdir(parents=True, exist_ok=True)
+    ts = timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    stem = f"backtest_report_{universe}_{ts}"
+    md_path = rdir / f"{stem}.md"
+    zip_path = rdir / f"{stem}.zip"
+
+    lines = [
+        f"# Backtest Report — `{universe}` ({ts})",
+        "",
+        "## 1. Run Metadata",
+        f"- **Universe:** `{universe}`",
+        f"- **Date range:** {date_range or 'n/a'}",
+        f"- **Runtime (s):** {f'{runtime_sec:.1f}' if runtime_sec is not None else 'n/a'}",
+        f"- **Params:** `{asdict(p)}`",
+        f"- **BacktestConfig:** `{asdict(cfg)}`",
+        "",
+        "## 2. Event Study & Control Baseline",
+        _df_to_md(summary_df),
+        "",
+        "## 3. Strength Metric Quintile Spreads (Q5 - Q1)",
+        _df_to_md(spread_df),
+        "",
+        "## 4. Slice Breakdowns",
+    ]
+    for col, tbl in slices.items():
+        lines.extend([f"### {col}", _df_to_md(tbl), ""])
+
+    lines.append("## 5. Walk-Forward Grid Search (IS -> OOS)")
+    if grid_df is not None and not grid_df.empty:
+        lines.append(_df_to_md(grid_df))
+    else:
+        lines.append("_Grid search not run._")
+    if plateau:
+        lines.extend(["", f"**Selected plateau:** `{plateau}`"])
+    if oos_locked_stats:
+        lines.extend(["", f"**Locked OOS stats:** `{oos_locked_stats}`"])
+    lines.append("")
+
+    lines.append("## 6. OOS Trade-Rule Summary")
+    if trade_unfiltered is not None:
+        ov, by_r = trade_unfiltered
+        lines.extend([
+            "### Unfiltered Baseline",
+            _df_to_md(pd.Series(ov).to_frame("value")),
+            "",
+            "#### By MA Regime",
+            _df_to_md(by_r),
+            "",
+        ])
+    if trade_filtered is not None:
+        ov, by_r = trade_filtered
+        lines.extend([
+            "### Filtered (High-Signal)",
+            _df_to_md(pd.Series(ov).to_frame("value")),
+            "",
+            "#### By MA Regime",
+            _df_to_md(by_r),
+            "",
+        ])
+
+    bundled_charts = [Path(cp) for cp in (chart_paths or []) if Path(cp).exists()]
+    lines.append("## 7. Bundled Charts")
+    if bundled_charts:
+        for cp in bundled_charts:
+            lines.append(f"- `{cp.name}`")
+    else:
+        lines.append("_No charts bundled._")
+
+    md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(md_path, arcname=md_path.name)
+        for cp in bundled_charts:
+            zf.write(cp, arcname=cp.name)
+
+    return md_path, zip_path

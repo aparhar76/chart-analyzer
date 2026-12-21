@@ -122,13 +122,125 @@ def test_end_to_end_synthetic_smoke():
 
 
 def test_notebook_valid_nbformat_v4():
-    """backtest_levels.ipynb parses cleanly as valid nbformat v4 JSON with 6 cells."""
+    """backtest_levels.ipynb parses cleanly as valid nbformat v4 JSON with 7 cells."""
     nb_path = Path(__file__).parent / "backtest_levels.ipynb"
     assert nb_path.exists()
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
     assert isinstance(nb["cells"], list)
-    assert len(nb["cells"]) == 6
+    assert len(nb["cells"]) == 7
     for cell in nb["cells"]:
         assert cell["cell_type"] in ("code", "markdown")
         assert isinstance(cell["source"], list)
+
+
+def test_multiprocessing_matches_single_thread():
+    """run_backtest(n_jobs=-1) produces identical events and metrics to n_jobs=1."""
+    data = {f"DEMO_{i}": ca.demo_prices(seed=i, n=550) for i in range(1, 5)}
+    p = ca.Params()
+    cfg = be.BacktestConfig(recluster_freq=15, lookback_bars=350, horizon_n=10)
+
+    ev1 = be.run_backtest(data, p=p, cfg=cfg, n_jobs=1)
+    evp = be.run_backtest(data, p=p, cfg=cfg, n_jobs=-1)
+
+    assert len(ev1) == len(evp)
+    pd.testing.assert_frame_equal(ev1, evp)
+
+
+def test_filter_events_and_trade_realism():
+    """filter_events, slippage_bps, max_open_positions, and confirm_close behave accurately."""
+    data = {f"DEMO_{i}": ca.demo_prices(seed=i, n=650) for i in range(1, 4)}
+    p = ca.Params()
+    cfg_base = be.BacktestConfig(recluster_freq=15, lookback_bars=400, horizon_n=10)
+    ev_df = be.run_backtest(data, p=p, cfg=cfg_base, n_jobs=1)
+    assert not ev_df.empty
+
+    flt = be.filter_events(ev_df, min_touches=3, min_clean_touch_ratio=0.5, vol_buckets=["low", "mid"])
+    if not flt.empty:
+        assert np.all(flt["touches"] >= 3)
+        assert np.all(flt["clean_touch_ratio"] >= 0.5)
+        assert set(flt["vol_bucket"].unique()).issubset({"low", "mid"})
+
+    # Slippage reduces expectancy_r vs 0 bps
+    _, st0, _ = be.simulate_trades(data, ev_df, cfg=be.BacktestConfig(slippage_bps=0.0, horizon_n=10))
+    _, st10, _ = be.simulate_trades(data, ev_df, cfg=be.BacktestConfig(slippage_bps=10.0, horizon_n=10))
+    assert st0["n_trades"] == st10["n_trades"]
+    if st0["n_trades"] > 0:
+        assert st10["expectancy_r"] < st0["expectancy_r"]
+
+    # max_open_positions cap respected
+    _, st_cap, _ = be.simulate_trades(
+        data, ev_df, cfg=be.BacktestConfig(max_open_positions=2, horizon_n=10)
+    )
+    assert st_cap["max_concurrent_open"] <= 2
+
+    # confirm_close mode runs cleanly
+    _, st_conf, _ = be.simulate_trades(
+        data, ev_df, cfg=be.BacktestConfig(entry_mode="confirm_close", horizon_n=10)
+    )
+    assert "n_trades" in st_conf
+
+
+def test_export_report_bundle(tmp_path):
+    """export_report_bundle writes .md report and .zip archive cleanly."""
+    import zipfile
+
+    data = {f"DEMO_{i}": ca.demo_prices(seed=i, n=550) for i in range(1, 3)}
+    p = ca.Params()
+    cfg = be.BacktestConfig(recluster_freq=20, lookback_bars=350, n_bootstrap=50, horizon_n=10)
+    ev_df = be.run_backtest(data, p=p, cfg=cfg, n_jobs=1)
+    summary_df = pd.DataFrame([be.block_bootstrap_lift_ci(ev_df, n_bootstrap=50)]).assign(period="ALL").set_index("period")
+    _, spread_df = be.quintile_report(ev_df)
+    slices = be.slice_breakdown(ev_df)
+    _, ov, by_r = be.simulate_trades(data, ev_df, cfg=cfg)
+
+    fake_png = tmp_path / "sample.png"
+    fake_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    md_path, zip_path = be.export_report_bundle(
+        reports_dir=tmp_path / "reports",
+        universe="demo",
+        p=p,
+        cfg=cfg,
+        summary_df=summary_df,
+        spread_df=spread_df,
+        slices=slices,
+        trade_unfiltered=(ov, by_r),
+        trade_filtered=(ov, by_r),
+        date_range="2025-01-01 to 2026-12-20",
+        runtime_sec=1.2,
+        chart_paths=[fake_png],
+        timestamp="20261220_190000",
+    )
+    assert md_path.exists()
+    assert zip_path.exists()
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "## 1. Run Metadata" in md_text
+    assert "## 2. Event Study & Control Baseline" in md_text
+    assert "## 6. OOS Trade-Rule Summary" in md_text
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = set(zf.namelist())
+        assert md_path.name in names
+        assert fake_png.name in names
+
+
+def test_events_parquet_cache(tmp_path):
+    """load_or_run_backtest caches Parquet and skips recomputation on second load."""
+    try:
+        import pyarrow  # noqa: F401
+    except ImportError:
+        import pytest
+        pytest.skip("pyarrow not installed")
+
+    data = {"DEMO_1": ca.demo_prices(seed=1, n=550)}
+    p = ca.Params()
+    cfg = be.BacktestConfig(recluster_freq=20, lookback_bars=350, horizon_n=10)
+
+    ev1, path1, cached1 = be.load_or_run_backtest(data, tmp_path, "demo", p=p, cfg=cfg, n_jobs=1)
+    assert not cached1
+    assert path1.exists()
+
+    ev2, path2, cached2 = be.load_or_run_backtest(data, tmp_path, "demo", p=p, cfg=cfg, n_jobs=1)
+    assert cached2
+    assert path1 == path2
+    assert len(ev1) == len(ev2)
