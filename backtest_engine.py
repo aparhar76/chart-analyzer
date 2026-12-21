@@ -133,6 +133,8 @@ def _level_records_from_df(
             "avg_reaction_atr": float(lv["avg_reaction_atr"]) if pd.notna(lv["avg_reaction_atr"]) else np.nan,
             "violation_count": int(lv["violation_count"]) if pd.notna(lv["violation_count"]) else 0,
             "clean_touch_ratio": float(lv["clean_touch_ratio"]) if pd.notna(lv["clean_touch_ratio"]) else np.nan,
+            "is_flipped": bool(lv["is_flipped"]) if "is_flipped" in lv and pd.notna(lv["is_flipped"]) else bool(lv["n_highs"] > 0 and lv["n_lows"] > 0),
+            "high_signal": bool(lv["high_signal"]) if "high_signal" in lv and pd.notna(lv["high_signal"]) else False,
             "members": members_global,
             "max_confirm_idx": max_confirm,
         })
@@ -173,7 +175,7 @@ def generate_pit_levels(
         df_win = df.iloc[win_start: t + 1]
         atr_win = atr.iloc[win_start: t + 1]
         levels = cluster_levels(df_win, hi_t - win_start, lo_t - win_start, atr_win, p)
-        levels, _ = add_strength(df_win, atr_win, levels, p)
+        levels, _ = add_strength(df_win, atr_win, levels, p, vol_bucket=str(vol_bucket[t]))
         rebalance_levels[t] = _level_records_from_df(
             levels, win_start, t, hi_confirm_map, lo_confirm_map
         )
@@ -360,13 +362,64 @@ def run_ticker_events(
                 )
                 is_flipped = (lv["n_highs"] > 0) if side == "support" else (lv["n_lows"] > 0)
 
-                # Nearest opposing level for optional trade-rule target
+                # Nearest opposing level (raw & high_signal) and Rank #1 high_signal levels
+                def _rank_key(o: dict):
+                    ctr = float(o["clean_touch_ratio"]) if np.isfinite(o["clean_touch_ratio"]) else -1.0
+                    return (-int(o["touches"]), -ctr, -int(bool(o["is_flipped"])), int(o["bars_since"]))
+
                 if side == "support":
                     opps = [o["band_lo"] for o in active_levels if o["band_lo"] > entry_ref]
                     next_target = min(opps) if opps else np.nan
+                    high_opps = [
+                        o for o in active_levels
+                        if o.get("high_signal") and o["band_lo"] > entry_ref
+                    ]
+                    if high_opps:
+                        nh = min(high_opps, key=lambda o: o["band_lo"])
+                        next_high_target = float(nh["band_lo"])
+                        next_high_bars_since = float(nh["bars_since"])
+                    else:
+                        next_high_target = np.nan
+                        next_high_bars_since = np.nan
                 else:
                     opps = [o["band_hi"] for o in active_levels if o["band_hi"] < entry_ref]
                     next_target = max(opps) if opps else np.nan
+                    high_opps = [
+                        o for o in active_levels
+                        if o.get("high_signal") and o["band_hi"] < entry_ref
+                    ]
+                    if high_opps:
+                        nh = max(high_opps, key=lambda o: o["band_hi"])
+                        next_high_target = float(nh["band_hi"])
+                        next_high_bars_since = float(nh["bars_since"])
+                    else:
+                        next_high_target = np.nan
+                        next_high_bars_since = np.nan
+
+                high_res_above = [
+                    o for o in active_levels
+                    if o.get("high_signal") and o["role"] != "support" and o["price"] > entry_ref
+                ]
+                if high_res_above:
+                    r1_res = min(high_res_above, key=_rank_key)
+                    rank1_high_res_price = float(r1_res["price"])
+                    rank1_high_res_bars_since = float(r1_res["bars_since"])
+                else:
+                    rank1_high_res_price = np.nan
+                    rank1_high_res_bars_since = np.nan
+
+                high_sup_below = [
+                    o for o in active_levels
+                    if o.get("high_signal") and o["role"] != "resistance" and o["price"] < entry_ref
+                ]
+                if high_sup_below:
+                    r1_sup = min(high_sup_below, key=_rank_key)
+                    rank1_high_sup_band_lo = float(r1_sup["band_lo"])
+                else:
+                    rank1_high_sup_band_lo = np.nan
+
+                bars_since_val = int(lv["bars_since"])
+                staleness_bucket = "fresh" if bars_since_val <= 90 else "stale"
 
                 events.append({
                     "ticker": ticker,
@@ -385,6 +438,12 @@ def run_ticker_events(
                     "approach_close": c_curr,
                     "atr": a_b,
                     "next_target": next_target,
+                    "next_level_target": next_target,
+                    "next_high_level_target": next_high_target,
+                    "next_high_level_bars_since": next_high_bars_since,
+                    "rank1_high_res_price": rank1_high_res_price,
+                    "rank1_high_res_bars_since": rank1_high_res_bars_since,
+                    "rank1_high_sup_band_lo": rank1_high_sup_band_lo,
                     "outcome": outcome,
                     "is_hold": int(outcome == "hold"),
                     "is_break": int(outcome == "break"),
@@ -396,6 +455,7 @@ def run_ticker_events(
                     "n_lows": lv["n_lows"],
                     "mix": lv["mix"],
                     "is_flipped": bool(is_flipped),
+                    "high_signal": bool(lv.get("high_signal", False)),
                     "touch_number": touch_num,
                     "touch_bucket": "3+" if touch_num >= 3 else str(touch_num),
                     "vol_share_pct": lv["vol_share_pct"],
@@ -404,7 +464,8 @@ def run_ticker_events(
                     "avg_reaction_atr": lv["avg_reaction_atr"],
                     "violation_count": lv["violation_count"],
                     "clean_touch_ratio": lv["clean_touch_ratio"],
-                    "bars_since": lv["bars_since"],
+                    "bars_since": bars_since_val,
+                    "staleness_bucket": staleness_bucket,
                     "ma_regime": reg,
                     "vol_bucket": vb,
                 })
@@ -578,9 +639,18 @@ def run_backtest(
     return match_controls(events_df.reset_index(drop=True), ctrl_pool, data_dict, cfg=cfg)
 
 
+REQUIRED_EVENT_COLS = (
+    "staleness_bucket",
+    "next_level_target",
+    "next_high_level_target",
+    "rank1_high_res_price",
+    "rank1_high_sup_band_lo",
+)
+
+
 def events_cache_key(universe: str, p: Params, cfg: BacktestConfig) -> str:
     """Deterministic cache key for Parquet persistence of event-study outputs."""
-    return f"{universe}_pa{p.pivot_atr}_ca{p.cluster_atr}_{p.level_mode}_rf{cfg.recluster_freq}"
+    return f"{universe}_pa{p.pivot_atr}_ca{p.cluster_atr}_{p.level_mode}_rf{cfg.recluster_freq}_v2"
 
 
 def load_or_run_backtest(
@@ -593,13 +663,15 @@ def load_or_run_backtest(
     n_jobs: int = -1,
     show_progress: bool = False,
 ) -> Tuple[pd.DataFrame, Path, bool]:
-    """Load cached events Parquet if present; otherwise run and save it.
+    """Load cached events Parquet if present and schema-valid; otherwise run and save it.
 
     Returns `(events_df, cache_path, loaded_from_cache)`.
     """
     cache_path = Path(cache_dir) / f"events_{events_cache_key(universe, p, cfg)}.parquet"
     if cache_path.exists() and not refresh:
-        return pd.read_parquet(cache_path), cache_path, True
+        cached = pd.read_parquet(cache_path)
+        if cached.empty or all(col in cached.columns for col in REQUIRED_EVENT_COLS):
+            return cached, cache_path, True
     ev_df = run_backtest(data_dict, p=p, cfg=cfg, n_jobs=n_jobs, show_progress=show_progress)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     ev_df.to_parquet(cache_path, index=False)
@@ -762,7 +834,10 @@ def slice_breakdown(
     by_cols: Optional[Sequence[str]] = None,
 ) -> Dict[str, pd.DataFrame]:
     """Slice hold rate, control hold rate, lift, and MFE/MAE across event attributes."""
-    by_cols = list(by_cols or ["ma_regime", "level_mode", "is_flipped", "touch_bucket", "vol_bucket", "side"])
+    by_cols = list(
+        by_cols
+        or ["ma_regime", "level_mode", "is_flipped", "touch_bucket", "vol_bucket", "side", "staleness_bucket"]
+    )
     out: Dict[str, pd.DataFrame] = {}
     if events_df.empty:
         return out
@@ -883,6 +958,34 @@ def _compute_trade_stats(trades: pd.DataFrame) -> dict:
     }
 
 
+def _resolve_opposing_target(
+    ev: pd.Series,
+    side: str,
+    target_mode: str,
+    exclude_stale_targets: bool,
+) -> float:
+    """Resolve candidate opposing target price for the requested target_mode."""
+    if target_mode == "nearest_raw":
+        raw = ev.get("next_level_target", ev.get("next_target", np.nan))
+        return float(raw) if pd.notna(raw) else np.nan
+    if target_mode == "nearest_high":
+        raw = ev.get("next_high_level_target", np.nan)
+        bs = ev.get("next_high_level_bars_since", np.nan)
+        if exclude_stale_targets and pd.notna(bs) and float(bs) > 90:
+            return np.nan
+        return float(raw) if pd.notna(raw) else np.nan
+    if target_mode == "rank1_high":
+        if side == "support":
+            raw = ev.get("rank1_high_res_price", np.nan)
+            bs = ev.get("rank1_high_res_bars_since", np.nan)
+            if exclude_stale_targets and pd.notna(bs) and float(bs) > 90:
+                return np.nan
+            return float(raw) if pd.notna(raw) else np.nan
+        raw = ev.get("rank1_high_sup_band_lo", np.nan)
+        return float(raw) if pd.notna(raw) else np.nan
+    raise ValueError(f"Unknown target_mode={target_mode!r}")
+
+
 def simulate_trades(
     data_dict: Dict[str, pd.DataFrame],
     events_df: pd.DataFrame,
@@ -891,6 +994,10 @@ def simulate_trades(
     min_clean_touch_ratio: Optional[float] = None,
     vol_buckets: Optional[Sequence[str]] = None,
     sides: Optional[Sequence[str]] = None,
+    min_rr: Optional[float] = None,
+    target_mode: str = "nearest_high",
+    exclude_stale_targets: bool = False,
+    horizon_n_override: Optional[int] = None,
 ) -> Tuple[pd.DataFrame, dict, pd.DataFrame]:
     """Simulate simple trade-rule overlay on event study rows.
 
@@ -898,6 +1005,12 @@ def simulate_trades(
     Supports:
       - `entry_mode`: `'touch_limit'`/`'limit'` or `'confirm_close'`/`'confirm'`
         (enters on approach close only if close holds inside/beyond the band).
+      - `target_mode`: `'nearest_raw'`, `'nearest_high'` (default), or `'rank1_high'`.
+      - `min_rr`: when set, skips trades whose opposing-target R:R is below `min_rr`
+        (unobstructed "Open Sky" trades without an opposing target pass using `target_r`).
+      - `exclude_stale_targets`: when True, treats stale opposing targets (`bars_since > 90`)
+        as Open Sky (uses `target_r` fallback).
+      - `horizon_n_override`: optional holding-window override (e.g. 40 or 60 bars).
       - `slippage_bps`: round-trip slippage in basis points deducted from P&L.
       - `max_open_positions`: caps simultaneous open trades; peak concurrency is
         always reported as `max_concurrent_open`.
@@ -919,6 +1032,7 @@ def simulate_trades(
     }
     entry_mode = cfg.entry_mode
     is_confirm = entry_mode in ("confirm_close", "confirm")
+    horizon_n = cfg.horizon_n if horizon_n_override is None else int(horizon_n_override)
 
     rows = []
     open_exits: List[pd.Timestamp] = []  # exit timestamps of currently open trades
@@ -949,10 +1063,12 @@ def simulate_trades(
             if risk <= 0:
                 continue
             target = entry + cfg.target_r * risk
-            if cfg.use_next_level_target and pd.notna(ev.get("next_target")):
-                nt = float(ev["next_target"])
-                if nt > entry:
+            if cfg.use_next_level_target:
+                nt = _resolve_opposing_target(ev, side, target_mode, exclude_stale_targets)
+                if np.isfinite(nt) and nt > entry:
                     target = nt
+                    if min_rr is not None and (target - entry) / risk < min_rr:
+                        continue
             direction = 1.0
         else:
             if is_confirm and approach_close > float(ev["band_hi"]):
@@ -963,13 +1079,15 @@ def simulate_trades(
             if risk <= 0:
                 continue
             target = entry - cfg.target_r * risk
-            if cfg.use_next_level_target and pd.notna(ev.get("next_target")):
-                nt = float(ev["next_target"])
-                if nt < entry:
+            if cfg.use_next_level_target:
+                nt = _resolve_opposing_target(ev, side, target_mode, exclude_stale_targets)
+                if np.isfinite(nt) and nt < entry:
                     target = nt
+                    if min_rr is not None and (entry - target) / risk < min_rr:
+                        continue
             direction = -1.0
 
-        end = min(b + 1 + cfg.horizon_n, len(cl_arr))
+        end = min(b + 1 + horizon_n, len(cl_arr))
         if end <= b + 1:
             continue
 
@@ -1034,6 +1152,48 @@ def simulate_trades(
     return trades, overall, by_regime
 
 
+def sweep_min_rr(
+    data_dict: Dict[str, pd.DataFrame],
+    events_df: pd.DataFrame,
+    cfg: BacktestConfig = BacktestConfig(),
+    thresholds: Sequence[Optional[float]] = (None, 1.0, 1.5, 2.0),
+    target_mode: str = "nearest_high",
+    min_touches: Optional[int] = None,
+    min_clean_touch_ratio: Optional[float] = None,
+    vol_buckets: Optional[Sequence[str]] = None,
+    sides: Optional[Sequence[str]] = None,
+    exclude_stale_targets: bool = False,
+    horizon_n_override: Optional[int] = None,
+) -> pd.DataFrame:
+    """Compare trade-rule performance across a sweep of `min_rr` crowding thresholds."""
+    rows = []
+    for thr in thresholds:
+        _, ov, _ = simulate_trades(
+            data_dict,
+            events_df,
+            cfg=cfg,
+            min_touches=min_touches,
+            min_clean_touch_ratio=min_clean_touch_ratio,
+            vol_buckets=vol_buckets,
+            sides=sides,
+            min_rr=thr,
+            target_mode=target_mode,
+            exclude_stale_targets=exclude_stale_targets,
+            horizon_n_override=horizon_n_override,
+        )
+        rows.append({
+            "min_rr": "none" if thr is None else float(thr),
+            "n_trades": ov["n_trades"],
+            "win_rate": ov["win_rate"],
+            "expectancy_r": ov["expectancy_r"],
+            "profit_factor": ov["profit_factor"],
+            "max_drawdown_r": ov["max_drawdown_r"],
+            "total_r": ov["total_r"],
+            "max_concurrent_open": ov["max_concurrent_open"],
+        })
+    return pd.DataFrame(rows)
+
+
 # ------------------------------------------------------- report export bundle
 def _df_to_md(df: pd.DataFrame, round_digits: int = 4) -> str:
     if df is None or df.empty:
@@ -1061,6 +1221,10 @@ def export_report_bundle(
     trade_unfiltered: Optional[Tuple[dict, pd.DataFrame]] = None,
     trade_filtered: Optional[Tuple[dict, pd.DataFrame]] = None,
     trade_strict: Optional[Tuple[dict, pd.DataFrame]] = None,
+    staleness_unfiltered: Optional[pd.DataFrame] = None,
+    staleness_filtered: Optional[pd.DataFrame] = None,
+    min_rr_sweep_df: Optional[pd.DataFrame] = None,
+    structural_horizon_df: Optional[pd.DataFrame] = None,
     date_range: str = "",
     runtime_sec: Optional[float] = None,
     chart_paths: Optional[Sequence[Path | str]] = None,
@@ -1141,8 +1305,25 @@ def export_report_bundle(
             "",
         ])
 
+    if staleness_unfiltered is not None or staleness_filtered is not None or min_rr_sweep_df is not None:
+        lines.append("## 7. Fresh vs. Stale & Crowding (`min_rr`) Sweep")
+        if staleness_unfiltered is not None:
+            lines.extend(["### Staleness Slice (Unfiltered)", _df_to_md(staleness_unfiltered), ""])
+        if staleness_filtered is not None:
+            lines.extend(["### Staleness Slice (High-Signal Filtered)", _df_to_md(staleness_filtered), ""])
+        if min_rr_sweep_df is not None:
+            lines.extend(["### Crowding Filter (`min_rr`) Sweep — OOS High-Signal (`nearest_high`)",
+                          _df_to_md(min_rr_sweep_df), ""])
+
+    if structural_horizon_df is not None:
+        lines.extend([
+            "## 8. Longer-Horizon Structural Target Check (OOS, `horizon_n=40` & `60`)",
+            _df_to_md(structural_horizon_df),
+            "",
+        ])
+
     bundled_charts = [Path(cp) for cp in (chart_paths or []) if Path(cp).exists()]
-    lines.append("## 7. Bundled Charts")
+    lines.append("## 9. Bundled Charts")
     if bundled_charts:
         for cp in bundled_charts:
             lines.append(f"- `{cp.name}`")

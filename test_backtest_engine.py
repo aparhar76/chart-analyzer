@@ -122,13 +122,13 @@ def test_end_to_end_synthetic_smoke():
 
 
 def test_notebook_valid_nbformat_v4():
-    """backtest_levels.ipynb parses cleanly as valid nbformat v4 JSON with 7 cells."""
+    """backtest_levels.ipynb parses cleanly as valid nbformat v4 JSON with 9 cells."""
     nb_path = Path(__file__).parent / "backtest_levels.ipynb"
     assert nb_path.exists()
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
     assert isinstance(nb["cells"], list)
-    assert len(nb["cells"]) == 7
+    assert len(nb["cells"]) == 9
     for cell in nb["cells"]:
         assert cell["cell_type"] in ("code", "markdown")
         assert isinstance(cell["source"], list)
@@ -208,6 +208,10 @@ def test_export_report_bundle(tmp_path):
         trade_unfiltered=(ov, by_r),
         trade_filtered=(ov, by_r),
         trade_strict=(ov, by_r),
+        staleness_unfiltered=slices.get("staleness_bucket"),
+        staleness_filtered=slices.get("staleness_bucket"),
+        min_rr_sweep_df=be.sweep_min_rr(data, ev_df, cfg=cfg),
+        structural_horizon_df=pd.DataFrame([{"horizon_n": 40, "target_strategy": "rank1_high", "n_trades": ov["n_trades"]}]),
         date_range="2025-01-01 to 2026-12-20",
         runtime_sec=1.2,
         chart_paths=[fake_png],
@@ -220,6 +224,8 @@ def test_export_report_bundle(tmp_path):
     assert "## 2. Event Study & Control Baseline" in md_text
     assert "## 6. OOS Trade-Rule Summary" in md_text
     assert "### Strict OOS" in md_text
+    assert "## 7. Fresh vs. Stale & Crowding (`min_rr`) Sweep" in md_text
+    assert "## 8. Longer-Horizon Structural Target Check" in md_text
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = set(zf.namelist())
         assert md_path.name in names
@@ -246,3 +252,104 @@ def test_events_parquet_cache(tmp_path):
     assert cached2
     assert path1 == path2
     assert len(ev1) == len(ev2)
+
+
+def test_staleness_bucket_and_slice():
+    """staleness_bucket labels <=90 as fresh and >90 as stale, and appears in slice_breakdown."""
+    data = {f"DEMO_{i}": ca.demo_prices(seed=i, n=700) for i in range(1, 4)}
+    cfg = be.BacktestConfig(recluster_freq=15, lookback_bars=500, horizon_n=10)
+    ev_df = be.run_backtest(data, p=ca.Params(), cfg=cfg, n_jobs=1)
+    assert not ev_df.empty
+    assert "bars_since" in ev_df.columns
+    assert "staleness_bucket" in ev_df.columns
+    assert np.all(ev_df.loc[ev_df["bars_since"] <= 90, "staleness_bucket"] == "fresh")
+    assert np.all(ev_df.loc[ev_df["bars_since"] > 90, "staleness_bucket"] == "stale")
+
+    slices = be.slice_breakdown(ev_df)
+    assert "staleness_bucket" in slices
+    assert "hold_lift" in slices["staleness_bucket"].columns
+
+
+def test_min_rr_filter_and_rank1_high_mode():
+    """min_rr skips crowded targets, allows Open Sky trades, and rank1_high uses Rank #1 target."""
+    n = 80
+    idx = pd.bdate_range("2025-01-01", periods=n)
+    cl = np.full(n, 102.0)
+    hi = np.full(n, 103.0)
+    lo = np.full(n, 101.0)
+    df = pd.DataFrame({"Open": cl, "High": hi, "Low": lo, "Close": cl, "Volume": np.full(n, 1e6)}, index=idx)
+    data = {"SYN": df}
+
+    # Support long: entry=100.5, stop=99.5 - 0.5*1.0 = 99.0 -> risk = 1.5
+    # Event 0: crowded nearest_high target = 101.5 (R:R = 1.0/1.5 = 0.67 < 1.5),
+    #          stale rank1_high target = 106.5 (R:R = 6.0/1.5 = 4.0)
+    # Event 1: Open Sky (no opposing target) -> passes min_rr using target_r=2.0 fallback
+    events = pd.DataFrame([
+        {
+            "ticker": "SYN", "bar_idx": 10, "date": idx[10], "side": "support",
+            "ma_regime": "bull", "vol_bucket": "low", "touches": 3, "clean_touch_ratio": 0.8,
+            "band_lo": 99.5, "band_hi": 100.5, "approach_close": 100.5, "atr": 1.0,
+            "next_target": 101.5, "next_level_target": 101.5,
+            "next_high_level_target": 101.5, "next_high_level_bars_since": 20.0,
+            "rank1_high_res_price": 106.5, "rank1_high_res_bars_since": 120.0,
+            "rank1_high_sup_band_lo": np.nan,
+        },
+        {
+            "ticker": "SYN", "bar_idx": 30, "date": idx[30], "side": "support",
+            "ma_regime": "bull", "vol_bucket": "low", "touches": 3, "clean_touch_ratio": 0.8,
+            "band_lo": 99.5, "band_hi": 100.5, "approach_close": 100.5, "atr": 1.0,
+            "next_target": np.nan, "next_level_target": np.nan,
+            "next_high_level_target": np.nan, "next_high_level_bars_since": np.nan,
+            "rank1_high_res_price": np.nan, "rank1_high_res_bars_since": np.nan,
+            "rank1_high_sup_band_lo": np.nan,
+        },
+    ])
+    cfg = be.BacktestConfig(entry_mode="touch_limit", use_next_level_target=True, target_r=2.0, horizon_n=10)
+
+    # No min_rr: both trades taken
+    tr_none, ov_none, _ = be.simulate_trades(data, events, cfg=cfg, min_rr=None, target_mode="nearest_high")
+    assert ov_none["n_trades"] == 2
+    assert np.isclose(tr_none.iloc[0]["target"], 101.5)
+    assert np.isclose(tr_none.iloc[1]["target"], 100.5 + 2.0 * 1.5)
+
+    # min_rr=1.5: crowded event 0 skipped, Open Sky event 1 allowed
+    tr_15, ov_15, _ = be.simulate_trades(data, events, cfg=cfg, min_rr=1.5, target_mode="nearest_high")
+    assert ov_15["n_trades"] == 1
+    assert tr_15.iloc[0]["date"] == idx[30]
+
+    # rank1_high (incl. stale): uses 106.5 for event 0
+    tr_r1, _, _ = be.simulate_trades(
+        data, events, cfg=cfg, min_rr=1.5, target_mode="rank1_high",
+        exclude_stale_targets=False, horizon_n_override=40,
+    )
+    assert len(tr_r1) == 2
+    assert np.isclose(tr_r1.iloc[0]["target"], 106.5)
+
+    # rank1_high (fresh only): excludes stale 106.5 (bars_since=120 > 90) -> Open Sky fallback 2R
+    tr_r1_fresh, _, _ = be.simulate_trades(
+        data, events, cfg=cfg, target_mode="rank1_high", exclude_stale_targets=True,
+    )
+    assert np.isclose(tr_r1_fresh.iloc[0]["target"], 100.5 + 2.0 * 1.5)
+
+    # sweep_min_rr returns expected comparison columns
+    sw = be.sweep_min_rr(data, events, cfg=cfg, thresholds=(None, 1.0, 1.5, 2.0), target_mode="nearest_high")
+    assert list(sw["n_trades"]) == [2, 1, 1, 1]
+    for col in ("min_rr", "n_trades", "win_rate", "expectancy_r", "profit_factor", "max_drawdown_r", "total_r"):
+        assert col in sw.columns
+
+
+def test_cache_schema_validation(tmp_path):
+    """load_or_run_backtest auto-recomputes when required columns are missing from Parquet cache."""
+    data = {"DEMO_1": ca.demo_prices(seed=1, n=550)}
+    p = ca.Params()
+    cfg = be.BacktestConfig(recluster_freq=20, lookback_bars=350, horizon_n=10)
+    cache_path = tmp_path / f"events_{be.events_cache_key('demo', p, cfg)}.parquet"
+
+    # Write stale-schema Parquet missing REQUIRED_EVENT_COLS
+    pd.DataFrame({"ticker": ["DEMO_1"], "date": [pd.Timestamp("2025-01-02")]}).to_parquet(cache_path, index=False)
+
+    ev_df, out_path, from_cache = be.load_or_run_backtest(data, tmp_path, "demo", p=p, cfg=cfg, n_jobs=1)
+    assert not from_cache
+    assert out_path == cache_path
+    for col in be.REQUIRED_EVENT_COLS:
+        assert col in ev_df.columns
