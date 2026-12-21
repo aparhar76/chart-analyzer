@@ -1060,6 +1060,7 @@ def export_report_bundle(
     oos_locked_stats: Optional[dict] = None,
     trade_unfiltered: Optional[Tuple[dict, pd.DataFrame]] = None,
     trade_filtered: Optional[Tuple[dict, pd.DataFrame]] = None,
+    trade_strict: Optional[Tuple[dict, pd.DataFrame]] = None,
     date_range: str = "",
     runtime_sec: Optional[float] = None,
     chart_paths: Optional[Sequence[Path | str]] = None,
@@ -1123,6 +1124,16 @@ def export_report_bundle(
         ov, by_r = trade_filtered
         lines.extend([
             "### Filtered (High-Signal)",
+            _df_to_md(pd.Series(ov).to_frame("value")),
+            "",
+            "#### By MA Regime",
+            _df_to_md(by_r),
+            "",
+        ])
+    if trade_strict is not None:
+        ov, by_r = trade_strict
+        lines.extend([
+            "### Strict OOS (confirm_close, fixed 2R, 10 bps, max 10 pos)",
             _df_to_md(pd.Series(ov).to_frame("value")),
             "",
             "#### By MA Regime",

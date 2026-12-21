@@ -207,6 +207,7 @@ def test_export_report_bundle(tmp_path):
         slices=slices,
         trade_unfiltered=(ov, by_r),
         trade_filtered=(ov, by_r),
+        trade_strict=(ov, by_r),
         date_range="2025-01-01 to 2026-12-20",
         runtime_sec=1.2,
         chart_paths=[fake_png],
@@ -218,6 +219,7 @@ def test_export_report_bundle(tmp_path):
     assert "## 1. Run Metadata" in md_text
     assert "## 2. Event Study & Control Baseline" in md_text
     assert "## 6. OOS Trade-Rule Summary" in md_text
+    assert "### Strict OOS" in md_text
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = set(zf.namelist())
         assert md_path.name in names

@@ -88,6 +88,26 @@ def compute_atr(df: pd.DataFrame, n: int) -> pd.Series:
     return tr.ewm(alpha=1 / n, adjust=False, min_periods=n).mean()  # Wilder
 
 
+def compute_vol_bucket(df: pd.DataFrame, atr: pd.Series, window: int = 252, min_bars: int = 60) -> str:
+    """Causal volatility tertile of the current bar's ATR/Close over trailing bars.
+
+    Returns 'low', 'mid', 'high', or 'n/a' if fewer than `min_bars` valid values exist.
+    """
+    atr_pct_all = (atr / df["Close"]).replace([np.inf, -np.inf], np.nan)
+    if len(atr_pct_all) == 0 or not np.isfinite(atr_pct_all.iloc[-1]):
+        return "n/a"
+    trail = atr_pct_all.iloc[-min(len(atr_pct_all), window):].dropna()
+    if len(trail) < min_bars:
+        return "n/a"
+    q1, q2 = np.quantile(trail.to_numpy(float), [1.0 / 3.0, 2.0 / 3.0])
+    cur = float(atr_pct_all.iloc[-1])
+    if cur <= q1:
+        return "low"
+    if cur <= q2:
+        return "mid"
+    return "high"
+
+
 # --------------------------------------------------------------------- pivots
 def find_pivots(df: pd.DataFrame, atr: pd.Series, p: Params):
     """Strictly causal, single-pass ZigZag-style swing-pivot detector.
@@ -226,7 +246,7 @@ def find_pivots(df: pd.DataFrame, atr: pd.Series, p: Params):
 LEVEL_COLS = ["price", "band_lo", "band_hi", "touches", "n_highs", "n_lows", "mix",
               "role", "last_idx", "bars_since", "members",
               "vol_share_pct", "vol_per_atr_pct", "avg_rel_vol", "avg_reaction_atr",
-              "violation_count", "clean_touch_ratio"]
+              "violation_count", "clean_touch_ratio", "is_flipped", "high_signal"]
 
 
 def _cluster(pts, tol_log, min_touches):
@@ -288,13 +308,14 @@ def cluster_levels(df, hi, lo, atr, p: Params) -> pd.DataFrame:
         rows.append(dict(price=center, band_lo=float(prices.min()), band_hi=float(prices.max()),
                          touches=len(g), n_highs=nh, n_lows=nl, mix=f"{nl}L/{nh}H",
                          role=role, last_idx=last, bars_since=last_bar - last,
-                         members=sorted(g)))
+                         members=sorted(g), is_flipped=bool(nh > 0 and nl > 0),
+                         high_signal=False))
     out = pd.DataFrame(rows, columns=LEVEL_COLS)
     return out.sort_values("price").reset_index(drop=True)
 
 
-def add_strength(df, atr, levels, p: Params):
-    """Add separate strength and chop/violation measures to each level (no blended score).
+def add_strength(df, atr, levels, p: Params, vol_bucket: str = "n/a"):
+    """Add separate strength, chop/violation, and high-signal flags to each level.
 
     vol_share_pct      % of all volume in the history traded inside the level's zone.
                        Daily volume is spread evenly across each bar's high-low range
@@ -310,6 +331,8 @@ def add_strength(df, atr, levels, p: Params):
                        Close crosses decisively from one side of the band to the
                        other (by > 0.25 * atr[t] beyond the opposite band edge).
     clean_touch_ratio  touches / (touches + violation_count).
+    high_signal        True when touches >= 3, clean_touch_ratio >= 0.5, and
+                       vol_bucket in ('low', 'mid').
 
     Returns (levels, pivot_stats) where pivot_stats[(idx, kind)] = (rel_vol, reaction_atr).
     """
@@ -327,6 +350,10 @@ def add_strength(df, atr, levels, p: Params):
     total = np.nansum(vol)
     rng = hi - lo
     N = p.reaction_bars
+    if "high_signal" in levels.columns:
+        levels["high_signal"] = levels["high_signal"].astype("boolean").fillna(False).astype(bool)
+    if "is_flipped" in levels.columns:
+        levels["is_flipped"] = levels["is_flipped"].astype("boolean").fillna(False).astype(bool)
 
     for lid, lv in levels.iterrows():
         # --- volume at price
@@ -375,8 +402,15 @@ def add_strength(df, atr, levels, p: Params):
         else:
             violations = 0
         touches = int(lv["touches"])
+        clean_ratio = float(touches / (touches + violations)) if (touches + violations) > 0 else np.nan
         levels.loc[lid, "violation_count"] = violations
-        levels.loc[lid, "clean_touch_ratio"] = float(touches / (touches + violations)) if (touches + violations) > 0 else np.nan
+        levels.loc[lid, "clean_touch_ratio"] = clean_ratio
+        levels.loc[lid, "high_signal"] = bool(
+            (touches >= 3)
+            and np.isfinite(clean_ratio)
+            and (clean_ratio >= 0.5)
+            and (vol_bucket in ("low", "mid"))
+        )
     return levels, pstats
 
 
@@ -455,13 +489,24 @@ def analyze(df: pd.DataFrame, p: Params) -> dict:
     hi, hi_confirm = hi[hi_mask], hi_confirm[hi_mask]
     lo, lo_confirm = lo[lo_mask], lo_confirm[lo_mask]
     close, a = float(df["Close"].iloc[-1]), float(atr.iloc[-1])
+    vol_bucket = compute_vol_bucket(df, atr)
 
     levels = cluster_levels(df, hi, lo, atr, p)
-    levels, pstats = add_strength(df, atr, levels, p)
+    levels, pstats = add_strength(df, atr, levels, p, vol_bucket=vol_bucket)
     sup = levels[(levels.price < close) & (levels.role != "resistance")]
     res = levels[(levels.price > close) & (levels.role != "support")]
     s = sup.iloc[-1] if len(sup) else None   # highest eligible level below price
     r = res.iloc[0] if len(res) else None    # lowest eligible level above price
+
+    # Overhead R:R check from current close to nearest resistance relative to support stop
+    support_rr_to_resist = np.nan
+    support_crowded = False
+    if s is not None and r is not None:
+        support_stop = float(s["band_lo"]) - 0.5 * a
+        risk = close - support_stop
+        if risk > 0:
+            support_rr_to_resist = round(float((float(r["price"]) - close) / risk), 2)
+            support_crowded = bool(support_rr_to_resist < 1.5)
 
     upper = fit_trend(hi, df["High"].to_numpy(), p, "upper")
     lower = fit_trend(lo, df["Low"].to_numpy(), p, "lower")
@@ -495,18 +540,25 @@ def analyze(df: pd.DataFrame, p: Params) -> dict:
     metrics = {
         "close": round(close, 2),
         "atr_pct": round(a / close * 100, 2),
+        "vol_bucket": vol_bucket,
         "support": round(s.price, 2) if s is not None else np.nan,
         "support_touches": int(s.touches) if s is not None else 0,
         "support_mix": s["mix"] if s is not None else "",
         "support_band_lo": round(s.band_lo, 2) if s is not None else np.nan,
         "support_band_hi": round(s.band_hi, 2) if s is not None else np.nan,
         "dist_support_atr": round((close - s.price) / a, 2) if s is not None else np.nan,
+        "support_is_flipped": bool(s["is_flipped"]) if s is not None else False,
+        "support_high_signal": bool(s["high_signal"]) if s is not None else False,
+        "support_rr_to_resist": support_rr_to_resist,
+        "support_crowded": support_crowded,
         "resistance": round(r.price, 2) if r is not None else np.nan,
         "resistance_touches": int(r.touches) if r is not None else 0,
         "resistance_mix": r["mix"] if r is not None else "",
         "resistance_band_lo": round(r.band_lo, 2) if r is not None else np.nan,
         "resistance_band_hi": round(r.band_hi, 2) if r is not None else np.nan,
         "dist_resist_atr": round((r.price - close) / a, 2) if r is not None else np.nan,
+        "resistance_is_flipped": bool(r["is_flipped"]) if r is not None else False,
+        "resistance_high_signal": bool(r["high_signal"]) if r is not None else False,
         "upper_slope_pct_bar": round((np.exp(upper["slope"]) - 1) * 100, 3) if upper else np.nan,
         "lower_slope_pct_bar": round((np.exp(lower["slope"]) - 1) * 100, 3) if lower else np.nan,
         "upper_r2": round(upper["r2"], 2) if upper else np.nan,
@@ -599,8 +651,10 @@ def plot(df, out, path, ticker, bars=200):
                 col = "tab:red"
             mid = (row.band_hi + row.band_lo) / 2
             half = max(row.band_hi - row.band_lo, min_w) / 2
+            is_hi = bool(row.high_signal)
+            alpha = 0.30 if is_hi else (0.20 if lid in near_ids else 0.08)
             fills.append(dict(y1=np.full(len(view), mid + half), y2=np.full(len(view), mid - half),
-                              alpha=0.30 if lid in near_ids else 0.10, color=col))
+                              alpha=alpha, color=col))
             centres.append(row.price)
             colors.append(col)
         kw["fill_between"] = fills
@@ -608,15 +662,17 @@ def plot(df, out, path, ticker, bars=200):
 
     m = out["metrics"]
     fig, axes = mpf.plot(view, type="candle", style="yahoo", addplot=aps, volume=False,
-                         title=f"{ticker}  ({m['channel_state']}, {m['ma_regime']})",
+                         title=f"{ticker}  ({m['channel_state']}, {m['ma_regime']}, {m['vol_bucket']} vol)",
                          figsize=(13, 7), returnfig=True, **kw)
     ax = axes[0]
     for lid, row in lv.iterrows():
-        txt = (f"{int(row.touches)}x {row['mix']} | vol {row.vol_share_pct:.0f}% | "
-               f"relV {row.avg_rel_vol:.1f}x | rx {row.avg_reaction_atr:.1f}ATR")
-        nearest = lid in near_ids
-        ax.text(1, row.price, txt, fontsize=7 if nearest else 6, va="bottom", ha="left",
-                fontweight="bold" if nearest else "normal", alpha=1.0 if nearest else 0.75,
+        clean_str = f"{row.clean_touch_ratio:.2f}" if pd.notna(row.clean_touch_ratio) else "n/a"
+        txt = (f"{int(row.touches)}x {row['mix']} | clean {clean_str}"
+               + (" | FLIP" if bool(row.is_flipped) else "")
+               + (" [HIGH]" if bool(row.high_signal) else ""))
+        emphasize = (lid in near_ids) or bool(row.high_signal)
+        ax.text(1, row.price, txt, fontsize=7 if emphasize else 6, va="bottom", ha="left",
+                fontweight="bold" if emphasize else "normal", alpha=1.0 if emphasize else 0.72,
                 bbox=dict(facecolor="white", edgecolor="none", alpha=0.65, pad=1))
     fig.savefig(path, dpi=130)
     import matplotlib.pyplot as plt
@@ -677,9 +733,9 @@ def main():
                 lt.insert(0, "ticker", t)
                 lt["last_touch"] = [df.index[int(i)].date() for i in lt["last_idx"]]
                 level_frames.append(lt)
-                cols = ["nearest", "price", "band_lo", "band_hi", "mix", "vol_share_pct",
-                        "vol_per_atr_pct", "avg_rel_vol", "avg_reaction_atr",
-                        "violation_count", "clean_touch_ratio", "last_touch"]
+                cols = ["nearest", "price", "band_lo", "band_hi", "mix",
+                        "violation_count", "clean_touch_ratio", "is_flipped", "high_signal",
+                        "vol_share_pct", "vol_per_atr_pct", "avg_rel_vol", "avg_reaction_atr", "last_touch"]
                 print(f"\n{t}: all levels (top = highest price)")
                 print(lt[cols].sort_values("price", ascending=False).round(2).to_string(index=False))
             if not a.no_chart:

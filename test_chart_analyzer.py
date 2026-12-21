@@ -146,16 +146,62 @@ def test_cli_smoke(tmp_path):
 
     mdf = pd.read_csv(metrics_csv)
     assert len(mdf) == 1
+    assert "vol_bucket" in mdf.columns
+    assert mdf.loc[0, "vol_bucket"] in ("low", "mid", "high", "n/a")
     assert "support_violations" in mdf.columns
     assert "support_clean_touch_ratio" in mdf.columns
+    assert "support_is_flipped" in mdf.columns
+    assert "support_high_signal" in mdf.columns
+    assert "support_rr_to_resist" in mdf.columns
+    assert "support_crowded" in mdf.columns
     assert "resistance_violations" in mdf.columns
     assert "resistance_clean_touch_ratio" in mdf.columns
+    assert "resistance_is_flipped" in mdf.columns
+    assert "resistance_high_signal" in mdf.columns
 
     ldf = pd.read_csv(levels_csv)
     assert len(ldf) > 0
     assert "violation_count" in ldf.columns
     assert "clean_touch_ratio" in ldf.columns
+    assert "is_flipped" in ldf.columns
+    assert "high_signal" in ldf.columns
     assert np.all((ldf["clean_touch_ratio"] >= 0) & (ldf["clean_touch_ratio"] <= 1))
 
     memdf = pd.read_csv(members_csv)
     assert len(memdf) > 0
+
+
+def test_vol_bucket_and_level_flags():
+    """Verify vol_bucket, is_flipped, high_signal, support_rr_to_resist, and support_crowded."""
+    # vol_bucket edge case: fewer than 60 valid bars -> 'n/a'
+    df_short = ca.demo_prices(seed=5, n=50)
+    atr_short = ca.compute_atr(df_short, 14)
+    assert ca.compute_vol_bucket(df_short, atr_short) == "n/a"
+
+    # Full analyze() returns valid new fields
+    df = ca.demo_prices(seed=7, n=600)
+    out = ca.analyze(df, ca.Params())
+    m = out["metrics"]
+    assert m["vol_bucket"] in ("low", "mid", "high")
+    assert isinstance(m["support_is_flipped"], bool)
+    assert isinstance(m["support_high_signal"], bool)
+    assert isinstance(m["resistance_is_flipped"], bool)
+    assert isinstance(m["resistance_high_signal"], bool)
+    assert isinstance(m["support_crowded"], bool)
+
+    lv = out["levels"]
+    assert "is_flipped" in lv.columns and "high_signal" in lv.columns
+    for _, row in lv.iterrows():
+        expected_flip = bool(row["n_highs"] > 0 and row["n_lows"] > 0)
+        assert bool(row["is_flipped"]) == expected_flip
+        expected_hi = bool(
+            row["touches"] >= 3
+            and pd.notna(row["clean_touch_ratio"])
+            and row["clean_touch_ratio"] >= 0.5
+            and m["vol_bucket"] in ("low", "mid")
+        )
+        assert bool(row["high_signal"]) == expected_hi
+
+    if pd.notna(m["support"]) and pd.notna(m["resistance"]):
+        assert pd.notna(m["support_rr_to_resist"])
+        assert m["support_crowded"] == bool(m["support_rr_to_resist"] < 1.5)
