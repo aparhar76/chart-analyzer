@@ -122,16 +122,18 @@ def test_end_to_end_synthetic_smoke():
 
 
 def test_notebook_valid_nbformat_v4():
-    """backtest_levels.ipynb parses cleanly as valid nbformat v4 JSON with 9 cells."""
+    """backtest_levels.ipynb parses cleanly as valid nbformat v4 JSON with 10 cells."""
     nb_path = Path(__file__).parent / "backtest_levels.ipynb"
     assert nb_path.exists()
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
     assert isinstance(nb["cells"], list)
-    assert len(nb["cells"]) == 9
+    assert len(nb["cells"]) == 10
     for cell in nb["cells"]:
         assert cell["cell_type"] in ("code", "markdown")
         assert isinstance(cell["source"], list)
+    c1_src = "".join(nb["cells"][0]["source"])
+    assert "RUN_RANKING_STUDY" in c1_src
 
 
 def test_multiprocessing_matches_single_thread():
@@ -353,3 +355,132 @@ def test_cache_schema_validation(tmp_path):
     assert out_path == cache_path
     for col in be.REQUIRED_EVENT_COLS:
         assert col in ev_df.columns
+    assert be.events_cache_key("demo", p, cfg).endswith("_v2")
+
+
+def test_analyze_band_strength_multivariate():
+    """Multivariate L2 logit returns finite coefficients, z/p-values, and OOS comparison."""
+    rng = np.random.default_rng(7)
+    n_is, n_oos = 150, 150
+    n = n_is + n_oos
+    dates = list(pd.bdate_range("2022-01-03", periods=n_is)) + list(pd.bdate_range("2024-01-02", periods=n_oos))
+    touches = rng.integers(2, 7, size=n)
+    ctr = np.clip(rng.uniform(0.3, 1.0, size=n), 0.0, 1.0)
+    is_flipped = rng.integers(0, 2, size=n).astype(bool)
+    bars_since = rng.integers(1, 200, size=n)
+    vol_bucket = rng.choice(["low", "mid", "high"], size=n)
+    side = rng.choice(["support", "resistance"], size=n)
+    logit = 0.5 * (touches - 4) + 2.0 * (ctr - 0.65) + 0.3 * is_flipped.astype(float) - 0.2 * np.log1p(bars_since)
+    prob = 1.0 / (1.0 + np.exp(-logit))
+    is_hold = (rng.uniform(size=n) < prob).astype(int)
+    ctrl_is_hold = rng.integers(0, 2, size=n)
+
+    ev_df = pd.DataFrame({
+        "date": dates,
+        "touches": touches,
+        "clean_touch_ratio": ctr,
+        "is_flipped": is_flipped,
+        "high_signal": (touches >= 3) & (ctr >= 0.5) & pd.Series(vol_bucket).isin(["low", "mid"]),
+        "bars_since": bars_since,
+        "vol_bucket": vol_bucket,
+        "side": side,
+        "is_hold": is_hold,
+        "ctrl_is_hold": ctrl_is_hold,
+    })
+
+    feat_df, oos_df = be.analyze_band_strength_multivariate(ev_df, is_end_date="2023-12-31", l2_reg=1.0)
+    assert not feat_df.empty
+    assert not oos_df.empty
+    assert set(feat_df["scope"].unique()) == {"all", "support", "resistance"}
+    for col in ("coef", "odds_ratio", "se", "z_score", "p_value"):
+        assert np.all(np.isfinite(feat_df[col].to_numpy(float)))
+    assert set(oos_df["method"].unique()) == {"lexicographic_current", "linear_is_pooled", "linear_is_by_side"}
+    assert set(oos_df["scope"].unique()) == {"all", "support", "resistance"}
+
+
+def test_structural_stop_and_rank1_support_only():
+    """stop_mode='rank1_high' widens stops and reduces initial_rr; rank1_support_only filters."""
+    n = 100
+    idx = pd.bdate_range("2025-01-01", periods=n)
+    cl = np.full(n, 102.0)
+    hi = np.full(n, 103.0)
+    lo = np.full(n, 101.0)
+    data = {"SYN": pd.DataFrame({"Open": cl, "High": hi, "Low": lo, "Close": cl, "Volume": np.full(n, 1e6)}, index=idx)}
+
+    # Event 0: touched support [99.5, 100.5], deeper Rank #1 support band_lo = 96.5 -> NOT Rank #1 support
+    # Event 1: touched support [99.5, 100.5], Rank #1 support band_lo = 99.5 -> IS Rank #1 support
+    events = pd.DataFrame([
+        {
+            "ticker": "SYN", "bar_idx": 10, "date": idx[10], "side": "support",
+            "ma_regime": "bull", "vol_bucket": "low", "touches": 3, "clean_touch_ratio": 0.8,
+            "band_lo": 99.5, "band_hi": 100.5, "approach_close": 100.5, "atr": 1.0,
+            "next_target": 106.5, "next_level_target": 106.5,
+            "next_high_level_target": 106.5, "next_high_level_bars_since": 20.0,
+            "rank1_high_res_price": 106.5, "rank1_high_res_bars_since": 20.0,
+            "rank1_high_sup_band_lo": 96.5,
+        },
+        {
+            "ticker": "SYN", "bar_idx": 30, "date": idx[30], "side": "support",
+            "ma_regime": "bull", "vol_bucket": "low", "touches": 4, "clean_touch_ratio": 0.85,
+            "band_lo": 99.5, "band_hi": 100.5, "approach_close": 100.5, "atr": 1.0,
+            "next_target": 106.5, "next_level_target": 106.5,
+            "next_high_level_target": 106.5, "next_high_level_bars_since": 20.0,
+            "rank1_high_res_price": 106.5, "rank1_high_res_bars_since": 20.0,
+            "rank1_high_sup_band_lo": 99.5,
+        },
+    ])
+    cfg = be.BacktestConfig(entry_mode="touch_limit", use_next_level_target=True, break_m_atr=0.5, horizon_n=10)
+
+    tr_near, _, _ = be.simulate_trades(data, events, cfg=cfg, target_mode="rank1_high", stop_mode="nearest")
+    tr_r1s, _, _ = be.simulate_trades(data, events, cfg=cfg, target_mode="rank1_high", stop_mode="rank1_high")
+    assert len(tr_near) == 2 and len(tr_r1s) == 2
+    # Event 0 stop widens from 99.0 to 96.0, cutting initial_rr from 6.0/1.5=4.0 to 6.0/4.5=1.333
+    assert np.isclose(tr_near.iloc[0]["stop"], 99.0)
+    assert np.isclose(tr_r1s.iloc[0]["stop"], 96.0)
+    assert tr_r1s.iloc[0]["initial_rr"] < tr_near.iloc[0]["initial_rr"]
+
+    # rank1_support_only=True skips Event 0, keeps Event 1
+    tr_only, ov_only, _ = be.simulate_trades(
+        data, events, cfg=cfg, target_mode="rank1_high", stop_mode="rank1_high", rank1_support_only=True
+    )
+    assert ov_only["n_trades"] == 1
+    assert tr_only.iloc[0]["date"] == idx[30]
+
+    # compare_support_stop_variants returns all 3 variants x 2 horizons
+    cmp_df = be.compare_support_stop_variants(data, events, cfg=cfg, horizons=(40, 60))
+    assert len(cmp_df) == 6
+    assert set(cmp_df["variant"].unique()) == {
+        "nearest_floor_baseline", "nearest_entry_rank1_stop", "rank1_support_only"
+    }
+    for col in ("horizon_n", "variant", "n_trades", "avg_initial_rr", "win_rate",
+                "expectancy_r", "profit_factor", "max_drawdown_r", "total_r", "max_concurrent_open"):
+        assert col in cmp_df.columns
+
+
+def test_export_report_bundle_ranking_sections_optional(tmp_path):
+    """export_report_bundle includes Sections 9 & 10 when provided and omits when None."""
+    p = ca.Params()
+    cfg = be.BacktestConfig()
+    empty = pd.DataFrame()
+    md_omit, _ = be.export_report_bundle(
+        reports_dir=tmp_path / "omit", universe="demo", p=p, cfg=cfg,
+        summary_df=empty, spread_df=empty, slices={}, timestamp="20261221_000001",
+    )
+    txt_omit = md_omit.read_text(encoding="utf-8")
+    assert "## 9. Band-Ranking & Feature Importance" not in txt_omit
+    assert "## 10. Nearest vs. Rank #1 Support" not in txt_omit
+    assert "## 9. Bundled Charts" in txt_omit
+
+    df_feat = pd.DataFrame([{"scope": "all", "feature": "touches", "coef": 0.4}])
+    df_oos = pd.DataFrame([{"scope": "all", "method": "linear_is_pooled", "q5_minus_q1_lift": 0.08}])
+    df_stop = pd.DataFrame([{"horizon_n": 40, "variant": "nearest_floor_baseline", "n_trades": 10}])
+    md_inc, _ = be.export_report_bundle(
+        reports_dir=tmp_path / "inc", universe="demo", p=p, cfg=cfg,
+        summary_df=empty, spread_df=empty, slices={},
+        ranking_feature_df=df_feat, ranking_oos_compare_df=df_oos, support_stop_compare_df=df_stop,
+        timestamp="20261221_000002",
+    )
+    txt_inc = md_inc.read_text(encoding="utf-8")
+    assert "## 9. Band-Ranking & Feature Importance (IS -> OOS)" in txt_inc
+    assert "## 10. Nearest vs. Rank #1 Support & Structural Stop (OOS)" in txt_inc
+    assert "## 11. Bundled Charts" in txt_inc

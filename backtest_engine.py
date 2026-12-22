@@ -27,7 +27,9 @@ import zipfile
 
 import numpy as np
 import pandas as pd
-from scipy.stats import spearmanr
+from scipy.optimize import minimize
+from scipy.special import expit
+from scipy.stats import norm, spearmanr
 
 from chart_analyzer import (
     Params,
@@ -935,7 +937,7 @@ def pick_plateau_params(grid_df: pd.DataFrame, min_events: int = 10) -> dict:
 def _compute_trade_stats(trades: pd.DataFrame) -> dict:
     if trades.empty:
         return {
-            "n_trades": 0, "win_rate": np.nan, "expectancy_r": np.nan,
+            "n_trades": 0, "avg_initial_rr": np.nan, "win_rate": np.nan, "expectancy_r": np.nan,
             "profit_factor": np.nan, "max_drawdown_r": np.nan, "total_r": 0.0,
             "max_concurrent_open": 0,
         }
@@ -947,8 +949,10 @@ def _compute_trade_stats(trades: pd.DataFrame) -> dict:
     peak = np.maximum.accumulate(np.r_[0.0, eq])[1:]
     max_dd = float(np.max(peak - eq)) if len(eq) else 0.0
     max_conc = int(trades["concurrent_open"].max()) if "concurrent_open" in trades.columns else 0
+    avg_rr = float(trades["initial_rr"].mean()) if "initial_rr" in trades.columns and trades["initial_rr"].notna().any() else np.nan
     return {
         "n_trades": int(len(r)),
+        "avg_initial_rr": avg_rr,
         "win_rate": float((r > 0).mean()),
         "expectancy_r": float(r.mean()),
         "profit_factor": pf,
@@ -998,6 +1002,8 @@ def simulate_trades(
     target_mode: str = "nearest_high",
     exclude_stale_targets: bool = False,
     horizon_n_override: Optional[int] = None,
+    stop_mode: str = "nearest",
+    rank1_support_only: bool = False,
 ) -> Tuple[pd.DataFrame, dict, pd.DataFrame]:
     """Simulate simple trade-rule overlay on event study rows.
 
@@ -1006,6 +1012,10 @@ def simulate_trades(
       - `entry_mode`: `'touch_limit'`/`'limit'` or `'confirm_close'`/`'confirm'`
         (enters on approach close only if close holds inside/beyond the band).
       - `target_mode`: `'nearest_raw'`, `'nearest_high'` (default), or `'rank1_high'`.
+      - `stop_mode`: `'nearest'` (default: `band_lo - break_m_atr * atr`) or `'rank1_high'`
+        (on support longs, anchors stop to `min(band_lo, rank1_high_sup_band_lo)`).
+      - `rank1_support_only`: when True, skips support longs unless the touched band is
+        the Rank #1 support (or no Rank #1 support exists).
       - `min_rr`: when set, skips trades whose opposing-target R:R is below `min_rr`
         (unobstructed "Open Sky" trades without an opposing target pass using `target_r`).
       - `exclude_stale_targets`: when True, treats stale opposing targets (`bars_since > 90`)
@@ -1055,10 +1065,19 @@ def simulate_trades(
 
         approach_close = float(ev["approach_close"])
         if side == "support":
+            if rank1_support_only:
+                r1_sup = ev.get("rank1_high_sup_band_lo", np.nan)
+                if pd.notna(r1_sup) and not np.isclose(float(ev["band_lo"]), float(r1_sup), rtol=0.0, atol=1e-4):
+                    continue
             if is_confirm and approach_close < float(ev["band_lo"]):
                 continue
             entry = approach_close if is_confirm else float(ev["band_hi"])
-            stop = float(ev["band_lo"]) - cfg.break_m_atr * a_b
+            stop_anchor = float(ev["band_lo"])
+            if stop_mode == "rank1_high":
+                r1_sup = ev.get("rank1_high_sup_band_lo", np.nan)
+                if pd.notna(r1_sup) and float(r1_sup) < entry:
+                    stop_anchor = min(stop_anchor, float(r1_sup))
+            stop = stop_anchor - cfg.break_m_atr * a_b
             risk = entry - stop
             if risk <= 0:
                 continue
@@ -1120,6 +1139,7 @@ def simulate_trades(
         concurrent_open = len(open_exits)
 
         slip_cost = entry * (cfg.slippage_bps / 10000.0) if cfg.slippage_bps else 0.0
+        initial_rr = direction * (target - entry) / risk
         pnl_r = (direction * (exit_px - entry) - slip_cost) / risk
         rows.append({
             "ticker": ev["ticker"],
@@ -1130,6 +1150,7 @@ def simulate_trades(
             "entry": entry,
             "stop": stop,
             "target": target,
+            "initial_rr": initial_rr,
             "exit_px": exit_px,
             "exit_reason": exit_reason,
             "bars_held": bars_held,
@@ -1194,6 +1215,258 @@ def sweep_min_rr(
     return pd.DataFrame(rows)
 
 
+# --------------------------------------- band-ranking & support/stop study
+def _build_ranking_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Build numeric feature matrix for multivariate band-strength analysis."""
+    out = pd.DataFrame(index=df.index)
+    out["touches"] = df["touches"].astype(float)
+    out["clean_touch_ratio"] = df["clean_touch_ratio"].astype(float)
+    out["is_flipped"] = df["is_flipped"].astype(float) if "is_flipped" in df.columns else 0.0
+    bs = np.clip(df["bars_since"].to_numpy(float), 0.0, None)
+    out["log_bars_since"] = np.log1p(bs)
+    out["is_low_mid_vol"] = df["vol_bucket"].isin(["low", "mid"]).astype(float)
+    out["is_resistance"] = (df["side"] == "resistance").astype(float)
+    return out
+
+
+def _fit_l2_logit(
+    X_std: np.ndarray,
+    y: np.ndarray,
+    l2_reg: float = 1.0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Fit L2-regularized logistic regression (intercept unregularized) via SciPy.
+
+    Returns `(params, se, z_score, p_value)` where `params[0]` is the intercept.
+    """
+    n, k = X_std.shape
+    X_aug = np.column_stack([np.ones(n, dtype=float), X_std])
+    reg_vec = np.r_[0.0, np.full(k, float(l2_reg))]
+
+    def loss_and_grad(theta: np.ndarray):
+        z = X_aug @ theta
+        p = expit(z)
+        # Numerically stable log-loss: log(1 + exp(z)) - y*z
+        nll = np.sum(np.logaddexp(0.0, z) - y * z) + 0.5 * np.sum(reg_vec * theta * theta)
+        grad = X_aug.T @ (p - y) + reg_vec * theta
+        return float(nll), grad
+
+    res = minimize(loss_and_grad, np.zeros(k + 1, dtype=float), jac=True, method="L-BFGS-B")
+    theta = res.x
+    p = expit(X_aug @ theta)
+    w = p * (1.0 - p)
+    H = (X_aug.T * w) @ X_aug + np.diag(reg_vec)
+    try:
+        cov = np.linalg.inv(H)
+    except np.linalg.LinAlgError:
+        cov = np.linalg.pinv(H)
+    se = np.sqrt(np.clip(np.diag(cov), 1e-18, None))
+    z_score = theta / se
+    p_value = 2.0 * norm.sf(np.abs(z_score))
+    return theta, se, z_score, p_value
+
+
+def _quintile_spread_for_score(sub: pd.DataFrame, score: np.ndarray) -> dict:
+    if len(sub) < 5 or np.nanstd(score) == 0:
+        return {
+            "n_oos": int(len(sub)),
+            "q1_lift": np.nan,
+            "q5_lift": np.nan,
+            "q5_minus_q1_lift": np.nan,
+            "spearman_rho": np.nan,
+            "spearman_p": np.nan,
+        }
+    tmp = pd.DataFrame({
+        "score": np.asarray(score, dtype=float),
+        "is_hold": sub["is_hold"].to_numpy(float),
+        "ctrl_is_hold": sub["ctrl_is_hold"].to_numpy(float),
+    })
+    ranked = tmp["score"].rank(method="first")
+    tmp["quintile"] = pd.qcut(ranked, q=5, labels=["Q1", "Q2", "Q3", "Q4", "Q5"])
+    grp = tmp.groupby("quintile", observed=False).agg(
+        hold_rate=("is_hold", "mean"),
+        ctrl_hold_rate=("ctrl_is_hold", "mean"),
+    )
+    grp["hold_lift"] = grp["hold_rate"] - grp["ctrl_hold_rate"]
+    lifts = grp["hold_lift"].to_numpy(float)
+    rho, pval = spearmanr(np.arange(1, 6), lifts) if np.isfinite(lifts).all() else (np.nan, np.nan)
+    return {
+        "n_oos": int(len(sub)),
+        "q1_lift": float(grp.loc["Q1", "hold_lift"]),
+        "q5_lift": float(grp.loc["Q5", "hold_lift"]),
+        "q5_minus_q1_lift": float(grp.loc["Q5", "hold_lift"] - grp.loc["Q1", "hold_lift"]),
+        "spearman_rho": float(rho) if np.isfinite(rho) else np.nan,
+        "spearman_p": float(pval) if np.isfinite(pval) else np.nan,
+    }
+
+
+def _lexicographic_score(df: pd.DataFrame) -> np.ndarray:
+    """Current stack-ranking percentile score based on existing priority tuple."""
+    hi = (
+        df["high_signal"].astype(float).to_numpy()
+        if "high_signal" in df.columns
+        else ((df["touches"] >= 3) & (df["clean_touch_ratio"] >= 0.5) & df["vol_bucket"].isin(["low", "mid"])).astype(float).to_numpy()
+    )
+    t = df["touches"].to_numpy(float)
+    ctr = np.nan_to_num(df["clean_touch_ratio"].to_numpy(float), nan=-1.0)
+    fl = df["is_flipped"].astype(float).to_numpy() if "is_flipped" in df.columns else np.zeros(len(df))
+    neg_bs = -np.nan_to_num(df["bars_since"].to_numpy(float), nan=1e9)
+    keys = np.column_stack([hi, t, ctr, fl, neg_bs])
+    # Convert tuple ordering to normalized [0, 1] rank score
+    order = np.lexsort((keys[:, 4], keys[:, 3], keys[:, 2], keys[:, 1], keys[:, 0]))
+    ranks = np.empty(len(df), dtype=float)
+    ranks[order] = np.linspace(0.0, 1.0, len(df)) if len(df) > 1 else np.array([0.5])
+    return ranks
+
+
+def analyze_band_strength_multivariate(
+    events_df: pd.DataFrame,
+    is_end_date: str = "2023-12-31",
+    l2_reg: float = 1.0,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Fit L2 logistic band-strength models In-Sample and compare rankings Out-of-Sample.
+
+    Returns:
+        `(ranking_feature_df, ranking_oos_compare_df)`
+    """
+    if events_df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    req = ["touches", "clean_touch_ratio", "bars_since", "vol_bucket", "side", "is_hold", "ctrl_is_hold", "date"]
+    work = events_df.dropna(subset=[c for c in req if c in events_df.columns]).copy()
+    if work.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    cutoff = pd.Timestamp(is_end_date)
+    is_df = work[pd.to_datetime(work["date"]) <= cutoff].copy()
+    oos_df = work[pd.to_datetime(work["date"]) > cutoff].copy()
+
+    # Graceful fallback if synthetic data has no split around cutoff
+    if len(is_df) < 20 or len(oos_df) < 20:
+        return pd.DataFrame(), pd.DataFrame()
+
+    feats_all = _build_ranking_features(work)
+    feat_names_pooled = ["touches", "clean_touch_ratio", "is_flipped", "log_bars_since", "is_low_mid_vol", "is_resistance"]
+    feat_names_side = ["touches", "clean_touch_ratio", "is_flipped", "log_bars_since", "is_low_mid_vol"]
+
+    feat_rows = []
+    fitted_models = {}
+
+    for scope, mask_fn, fnames in [
+        ("all", lambda d: np.ones(len(d), dtype=bool), feat_names_pooled),
+        ("support", lambda d: (d["side"] == "support").to_numpy(), feat_names_side),
+        ("resistance", lambda d: (d["side"] == "resistance").to_numpy(), feat_names_side),
+    ]:
+        sub_is = is_df.loc[mask_fn(is_df)]
+        if len(sub_is) < 10:
+            continue
+        X_raw = feats_all.loc[sub_is.index, fnames].to_numpy(float)
+        y = sub_is["is_hold"].to_numpy(float)
+        mu = X_raw.mean(axis=0)
+        sd = X_raw.std(axis=0)
+        sd_safe = np.where(sd > 0, sd, 1.0)
+        X_std = (X_raw - mu) / sd_safe
+
+        theta, se, z_score, p_value = _fit_l2_logit(X_std, y, l2_reg=l2_reg)
+        fitted_models[scope] = (fnames, mu, sd_safe, theta)
+        for j, fname in enumerate(fnames, start=1):
+            coef = float(theta[j])
+            feat_rows.append({
+                "scope": scope,
+                "feature": fname,
+                "coef": coef,
+                "odds_ratio": float(np.exp(np.clip(coef, -20.0, 20.0))),
+                "se": float(se[j]),
+                "z_score": float(z_score[j]),
+                "p_value": float(p_value[j]),
+                "n_is": int(len(sub_is)),
+            })
+
+    ranking_feature_df = pd.DataFrame(feat_rows)
+
+    def _predict(model_key: str, df_sub: pd.DataFrame) -> np.ndarray:
+        fnames, mu, sd_safe, theta = fitted_models[model_key]
+        X_raw = feats_all.loc[df_sub.index, fnames].to_numpy(float)
+        X_std = (X_raw - mu) / sd_safe
+        return expit(theta[0] + X_std @ theta[1:])
+
+    if "all" not in fitted_models:
+        return ranking_feature_df, pd.DataFrame()
+
+    oos_pooled_score = pd.Series(_predict("all", oos_df), index=oos_df.index)
+    oos_side_score = oos_pooled_score.copy()
+    for sk in ("support", "resistance"):
+        if sk in fitted_models:
+            s_idx = oos_df.index[oos_df["side"] == sk]
+            if len(s_idx):
+                oos_side_score.loc[s_idx] = _predict(sk, oos_df.loc[s_idx])
+
+    oos_rows = []
+    for scope, sub_oos in [
+        ("all", oos_df),
+        ("support", oos_df[oos_df["side"] == "support"]),
+        ("resistance", oos_df[oos_df["side"] == "resistance"]),
+    ]:
+        if len(sub_oos) < 5:
+            continue
+        for method, scores in [
+            ("lexicographic_current", _lexicographic_score(sub_oos)),
+            ("linear_is_pooled", oos_pooled_score.loc[sub_oos.index].to_numpy()),
+            ("linear_is_by_side", oos_side_score.loc[sub_oos.index].to_numpy()),
+        ]:
+            rec = {"scope": scope, "method": method}
+            rec.update(_quintile_spread_for_score(sub_oos, scores))
+            oos_rows.append(rec)
+
+    ranking_oos_compare_df = pd.DataFrame(oos_rows)
+    return ranking_feature_df, ranking_oos_compare_df
+
+
+def compare_support_stop_variants(
+    data_dict: Dict[str, pd.DataFrame],
+    events_df: pd.DataFrame,
+    cfg: BacktestConfig = BacktestConfig(),
+    horizons: Sequence[int] = (40, 60),
+    min_touches: Optional[int] = 3,
+    min_clean_touch_ratio: Optional[float] = 0.5,
+    vol_buckets: Optional[Sequence[str]] = ("low", "mid"),
+) -> pd.DataFrame:
+    """Compare nearest floor vs. Rank #1 structural stop and Rank #1 support-only entries."""
+    variants = [
+        ("nearest_floor_baseline", "nearest", False),
+        ("nearest_entry_rank1_stop", "rank1_high", False),
+        ("rank1_support_only", "rank1_high", True),
+    ]
+    rows = []
+    for h in horizons:
+        for vname, smode, r1_only in variants:
+            _, ov, _ = simulate_trades(
+                data_dict,
+                events_df,
+                cfg=cfg,
+                min_touches=min_touches,
+                min_clean_touch_ratio=min_clean_touch_ratio,
+                vol_buckets=vol_buckets,
+                target_mode="rank1_high",
+                exclude_stale_targets=True,
+                horizon_n_override=h,
+                stop_mode=smode,
+                rank1_support_only=r1_only,
+            )
+            rows.append({
+                "horizon_n": int(h),
+                "variant": vname,
+                "n_trades": ov["n_trades"],
+                "avg_initial_rr": ov["avg_initial_rr"],
+                "win_rate": ov["win_rate"],
+                "expectancy_r": ov["expectancy_r"],
+                "profit_factor": ov["profit_factor"],
+                "max_drawdown_r": ov["max_drawdown_r"],
+                "total_r": ov["total_r"],
+                "max_concurrent_open": ov["max_concurrent_open"],
+            })
+    return pd.DataFrame(rows)
+
+
 # ------------------------------------------------------- report export bundle
 def _df_to_md(df: pd.DataFrame, round_digits: int = 4) -> str:
     if df is None or df.empty:
@@ -1225,6 +1498,9 @@ def export_report_bundle(
     staleness_filtered: Optional[pd.DataFrame] = None,
     min_rr_sweep_df: Optional[pd.DataFrame] = None,
     structural_horizon_df: Optional[pd.DataFrame] = None,
+    ranking_feature_df: Optional[pd.DataFrame] = None,
+    ranking_oos_compare_df: Optional[pd.DataFrame] = None,
+    support_stop_compare_df: Optional[pd.DataFrame] = None,
     date_range: str = "",
     runtime_sec: Optional[float] = None,
     chart_paths: Optional[Sequence[Path | str]] = None,
@@ -1322,8 +1598,30 @@ def export_report_bundle(
             "",
         ])
 
+    has_ranking = (
+        (ranking_feature_df is not None and not ranking_feature_df.empty)
+        or (ranking_oos_compare_df is not None and not ranking_oos_compare_df.empty)
+    )
+    if has_ranking:
+        lines.append("## 9. Band-Ranking & Feature Importance (IS -> OOS)")
+        if ranking_feature_df is not None and not ranking_feature_df.empty:
+            lines.extend(["### Multivariate L2 Logistic Coefficients (In-Sample)",
+                          _df_to_md(ranking_feature_df), ""])
+        if ranking_oos_compare_df is not None and not ranking_oos_compare_df.empty:
+            lines.extend(["### OOS Ranking Method Comparison (Quintile Spreads)",
+                          _df_to_md(ranking_oos_compare_df), ""])
+
+    has_stop_cmp = support_stop_compare_df is not None and not support_stop_compare_df.empty
+    if has_stop_cmp:
+        lines.extend([
+            "## 10. Nearest vs. Rank #1 Support & Structural Stop (OOS)",
+            _df_to_md(support_stop_compare_df),
+            "",
+        ])
+
     bundled_charts = [Path(cp) for cp in (chart_paths or []) if Path(cp).exists()]
-    lines.append("## 9. Bundled Charts")
+    charts_sec = 9 + int(has_ranking) + int(has_stop_cmp)
+    lines.append(f"## {charts_sec}. Bundled Charts")
     if bundled_charts:
         for cp in bundled_charts:
             lines.append(f"- `{cp.name}`")
